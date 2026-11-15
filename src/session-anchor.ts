@@ -2,6 +2,8 @@ import { RequestError } from "@agentclientprotocol/sdk";
 import {
   findFoldedPromptAnchor,
   findFoldedPromptParent,
+  isDisplayMessageEntry,
+  rebuildTranscriptDisplayChain,
   type RawTranscriptEntry,
 } from "./transcript-history.js";
 
@@ -25,17 +27,32 @@ export type ForkAnchorDependencies = {
   dir?: string;
   /** 读取 SDK 有效链；fork 解析只调用一次。 */
   readChain: (dir?: string) => Promise<readonly AnchorChainMessage[]>;
-  /** 读取原始磁盘 transcript；仅在 folded fallback 时调用。 */
+  /** 读取原始磁盘 transcript；仅在有效链未命中（compacted / folded fallback）时调用。 */
   readRawEntries: () => Promise<RawTranscriptEntry[] | undefined>;
   /** ACP messageId 分类器，与 live/replay 的 chunk 分组共用。 */
   messageIdForGrouping: (message: AnchorChainMessage) => string | undefined;
 };
 
+/**
+ * 压缩前的消息不在 SDK 有效链上（`compact_boundary` 的 `parentUuid: null` 截断了它），
+ * 但回放用跨边界的显示链展示它们、客户端也能从它们分叉/回退。在同一条显示链上
+ * 定位锚点，保证「能看到的消息就能当锚点」。无压缩边界时返回 undefined。
+ */
+function locateInDisplayChain(
+  rawEntries: RawTranscriptEntry[] | undefined,
+  match: (message: RawTranscriptEntry) => boolean,
+): { chain: RawTranscriptEntry[]; index: number } | undefined {
+  const display = rawEntries && rebuildTranscriptDisplayChain(rawEntries);
+  if (display === undefined) return undefined;
+  const chain = display.filter(isDisplayMessageEntry);
+  return { chain, index: chain.findIndex(match) };
+}
+
 export type ForkAnchorResolution = {
   /** 传给 SDK `forkSession({upToMessageId})` 的切点（该参数是 inclusive）。 */
   upToMessageId: string;
   /** 锚点解析来源，仅供调用方日志使用。 */
-  resolution: "live" | "active" | "folded";
+  resolution: "live" | "active" | "compacted" | "folded";
 };
 
 /**
@@ -80,12 +97,28 @@ export async function resolveForkAnchor(
         `Fork point message ${messageId} is the first message of session ${sessionId}; there is no history to fork before it`,
       );
     }
+    const rawEntries = await dependencies.readRawEntries();
+    const located = locateInDisplayChain(rawEntries, (message) =>
+      anchorUuid !== undefined
+        ? message.uuid === anchorUuid
+        : dependencies.messageIdForGrouping(message) === messageId,
+    );
+    if (located !== undefined && located.index >= 0) {
+      if (located.index === 0) {
+        throw RequestError.invalidParams(
+          { messageId },
+          `Fork point message ${messageId} is the first message of session ${sessionId}; there is no history to fork before it`,
+        );
+      }
+      const previous = located.chain[located.index - 1];
+      if (previous !== undefined) return { upToMessageId: previous.uuid, resolution: "compacted" };
+    }
     // folded fallback：被 CLI 折叠进运行中 turn 的 prompt（steering）在有效链上
     // 没有行——它是 `queued_command` attachment，被 `getSessionMessages` 过滤掉。
     // 该行的 `attachment.source_uuid` 保留了客户端的 messageId，`parentUuid` 是
     // 投递挂靠的消息；切在那里就把 folded prompt 及其之后排除在 fork 外。
     // 若匹配不到、或 parent 已不在有效链上（rewind 丢弃的分支不得复活），按未找到处理。
-    upToMessageId = findFoldedPromptParent(await dependencies.readRawEntries(), messageId, chain);
+    upToMessageId = findFoldedPromptParent(rawEntries, messageId, located?.chain ?? chain);
     resolution = "folded";
     if (upToMessageId === undefined) {
       throw RequestError.invalidParams(
@@ -106,7 +139,7 @@ export type RewindAnchorDependencies = {
   dir?: string;
   /** 读取 SDK 有效链；rewind 解析只调用一次。 */
   readChain: (dir?: string) => Promise<readonly AnchorChainMessage[]>;
-  /** 读取原始磁盘 transcript；仅在 folded fallback 时调用。 */
+  /** 读取原始磁盘 transcript；仅在有效链未命中（compacted / folded fallback）时调用。 */
   readRawEntries: () => Promise<RawTranscriptEntry[] | undefined>;
   /** ACP messageId 分类器，与 live/replay 的 chunk 分组共用。 */
   messageIdForGrouping: (message: AnchorChainMessage) => string | undefined;
@@ -117,7 +150,7 @@ export type RewindAnchorResolution = {
   anchorUuid: string;
   /** `resumeSessionAt` 的前驱（inclusive 语义）；首条消息为 undefined。 */
   previousUuid: string | undefined;
-  resolution: "active" | "folded";
+  resolution: "active" | "compacted" | "folded";
 };
 
 /**
@@ -157,7 +190,20 @@ export async function resolveRewindAnchor(
       resolution: "active",
     };
   }
-  const folded = findFoldedPromptAnchor(await dependencies.readRawEntries(), messageId, chain);
+  const rawEntries = await dependencies.readRawEntries();
+  const located = locateInDisplayChain(
+    rawEntries,
+    (message) => dependencies.messageIdForGrouping(message) === messageId,
+  );
+  const anchor = located !== undefined ? located.chain[located.index] : undefined;
+  if (located !== undefined && anchor !== undefined) {
+    return {
+      anchorUuid: anchor.uuid,
+      previousUuid: located.chain[located.index - 1]?.uuid,
+      resolution: "compacted",
+    };
+  }
+  const folded = findFoldedPromptAnchor(rawEntries, messageId, located?.chain ?? chain);
   if (folded === undefined) return undefined;
   return { anchorUuid: folded.uuid, previousUuid: folded.parentUuid, resolution: "folded" };
 }

@@ -31,6 +31,26 @@ const DEFAULT_CHAIN = [
   row("user", "uuid-user-3"),
 ];
 
+/** turn 中途压缩的原始 transcript：pre-1 → pre-a1 → pre-2 → pre-a2 ‖ boundary → summary → post-a3。
+ *  SDK 有效链只剩 summary 起的尾部（{@link COMPACTED_CHAIN}）。 */
+const COMPACTED_RAW: RawTranscriptEntry[] = [
+  { uuid: "pre-1", parentUuid: null, type: "user", message: {} },
+  { uuid: "pre-a1", parentUuid: "pre-1", type: "assistant", message: { id: "api-pre-1" } },
+  { uuid: "pre-2", parentUuid: "pre-a1", type: "user", message: {} },
+  { uuid: "pre-a2", parentUuid: "pre-2", type: "assistant", message: { id: "api-pre-2" } },
+  queuedCommand("pre-att", "pre-a1", "acp-steered-pre"),
+  {
+    uuid: "boundary",
+    parentUuid: null,
+    logicalParentUuid: "pre-a2",
+    type: "system",
+    subtype: "compact_boundary",
+  },
+  { uuid: "summary", parentUuid: "boundary", type: "user", isCompactSummary: true, message: {} },
+  { uuid: "post-a3", parentUuid: "summary", type: "assistant", message: { id: "api-post-3" } },
+];
+const COMPACTED_CHAIN = [row("user", "summary"), row("assistant", "post-a3", "api-post-3")];
+
 function resolve(options: {
   chain?: AnchorChainMessage[];
   raw?: RawTranscriptEntry[] | undefined;
@@ -88,6 +108,35 @@ describe("resolveForkAnchor", () => {
       raw: [queuedCommand("uuid-att-1", "uuid-rewound-away", "acp-steered-1")],
     });
     await expect(anchor("acp-steered-1")).rejects.toThrow(/not found/i);
+  });
+
+  it("压缩前的锚点不在有效链上时沿跨边界的显示链解析", async () => {
+    const { anchor } = resolve({ chain: COMPACTED_CHAIN, raw: COMPACTED_RAW });
+    await expect(anchor("pre-2")).resolves.toEqual({
+      upToMessageId: "pre-a1",
+      resolution: "compacted",
+    });
+  });
+
+  it("live UUID 指向压缩前消息时同样走显示链", async () => {
+    const { anchor } = resolve({ chain: COMPACTED_CHAIN, raw: COMPACTED_RAW });
+    await expect(anchor("anything", { liveUuid: "pre-2" })).resolves.toEqual({
+      upToMessageId: "pre-a1",
+      resolution: "compacted",
+    });
+  });
+
+  it("压缩前的首条消息仍按首条消息报错", async () => {
+    const { anchor } = resolve({ chain: COMPACTED_CHAIN, raw: COMPACTED_RAW });
+    await expect(anchor("pre-1")).rejects.toThrow(/first message/);
+  });
+
+  it("压缩前的 folded prompt 以显示链校验父消息", async () => {
+    const { anchor } = resolve({ chain: COMPACTED_CHAIN, raw: COMPACTED_RAW });
+    await expect(anchor("acp-steered-pre")).resolves.toEqual({
+      upToMessageId: "pre-a1",
+      resolution: "folded",
+    });
   });
 
   it("首条消息没有前驱：明确 invalidParams 而不是整份复制", async () => {
@@ -170,6 +219,20 @@ describe("resolveRewindAnchor", () => {
       anchorUuid: "uuid-user-1",
       previousUuid: undefined,
       resolution: "active",
+    });
+  });
+
+  it("压缩前的锚点沿跨边界的显示链解析成自身 uuid + 前驱", async () => {
+    const { anchor } = resolveRewind({ chain: COMPACTED_CHAIN, raw: COMPACTED_RAW });
+    await expect(anchor("pre-2")).resolves.toEqual({
+      anchorUuid: "pre-2",
+      previousUuid: "pre-a1",
+      resolution: "compacted",
+    });
+    await expect(anchor("acp-steered-pre")).resolves.toEqual({
+      anchorUuid: "pre-att",
+      previousUuid: "pre-a1",
+      resolution: "folded",
     });
   });
 

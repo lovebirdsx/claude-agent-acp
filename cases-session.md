@@ -92,7 +92,8 @@ CLI 的 first-party 家族改写会把内置 Explore 子 agent 从网关模型�
 1. **磁盘为唯一真相**：live 映射未命中时读 `getSessionMessages(sid, {dir})`（与 `messageIdBefore` 同一次读取，不增 IO），用 `messageIdForGrouping` / `uuid` 双判据匹配锚点——user 轮的 uuid **就是**发给 client 的 messageId（`prompt()` 把 `_meta.messageId` 盖成 `SDKMessage.uuid`），assistant 轮按 API id 归类。（AIR 锚点路径的 `fork-session.ts` 的 `loadFullSessionHistory` 已随 AIR 退役删除，tip fork 现只剩 SDK `forkSession`。）对齐 codex 侧（`SessionFork.ts` 从持久化 thread 解析，故其无此 bug）。
 2. **解析不到即 `RequestError.invalidParams`**，绝不静默退回整份复制（对齐 fork 自己的 rewind 失败形态）。锚点是**首条消息**同样报错——`upToMessageId` inclusive 且 SDK 无法表达"空历史"，而该锚点可达（粘性条右键菜单），不能给整份副本。
 3. **折叠（steered）prompt 兜底**：turn 运行中发的 prompt 被 CLI 折叠进该 turn，落盘为 `queued_command` **attachment 行**，`getSessionMessages` 会过滤它 → 该 messageId 在有效链上无行可锚（resident 时 live 表也只是把它映射到自己）。此时用 `readTranscriptEntries`（读原始行）找 `isQueuedCommandEntry(entry) && entry.attachment.source_uuid === messageId`，取其 `parentUuid` 作切点；**该 parent 必须仍在有效链上**（`chain.some`），否则视为未知——rewind 留下的孤儿 attachment 不得复活已删轮次。没有这层兜底，修复会把"静默整份复制"变成"硬报错"，属可见回归。
-4. **空 `cwd` 退化为全项目搜索**：helper 用 `dir !== undefined && dir.length > 0 ? { dir } : {}`——SDK 省略 `dir` 时"searches all projects"，传空串则匹配不到任何项目。
+4. **压缩前锚点走显示链（`resolution=compacted`）**：`compact_boundary` 的 `parentUuid: null` 让有效链从摘要起步，压缩前的消息全不在其上——但回放用 `rebuildTranscriptDisplayChain` 跨边界展示它们，用户照样能点 fork / rewind（实报：turn 中途 auto-compact，该 turn 的 prompt 落在边界前，fork 报 `was not found`）。有效链未命中时在同一条显示链（只取 `isDisplayMessageEntry`）上定位锚点与前驱；folded 兜底的父消息校验也改用显示链。SDK `forkSession({upToMessageId})` 接受边界前的 uuid 并正确切片（真实 SDK 用例 `fork-session-sdk.test.ts` 的 pre-compaction anchor）。rewind 磁盘兜底同理。
+5. **空 `cwd` 退化为全项目搜索**：helper 用 `dir !== undefined && dir.length > 0 ? { dir } : {}`——SDK 省略 `dir` 时"searches all projects"，传空串则匹配不到任何项目。
 
 不传 `_meta.rewindTo` 的调用（tip fork / 命令面板 / `forkSideTask`）保持整份复制，语义不变。**勿改回"不唤醒源会话就静默复制"**：唤醒的代价是 spawn + 整会话 replay（长会话数十秒），且违背该路径的既有设计。
 

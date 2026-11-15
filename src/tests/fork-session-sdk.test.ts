@@ -43,6 +43,15 @@ const C_U2 = "c5555555-5555-4555-8555-555555555555";
 const C_A2 = "c6666666-6666-4666-8666-666666666666";
 const C_U3 = "c7777777-7777-4777-8777-777777777777";
 
+const MID_SESSION_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const M_U1 = "d1111111-1111-4111-8111-111111111111";
+const M_A1 = "d2222222-2222-4222-8222-222222222222";
+const M_U2 = "d3333333-3333-4333-8333-333333333333";
+const M_A2 = "d4444444-4444-4444-8444-444444444444";
+const M_BOUNDARY = "d5555555-5555-4555-8555-555555555555";
+const M_SUMMARY = "d6666666-6666-4666-8666-666666666666";
+const M_A3 = "d7777777-7777-4777-8777-777777777777";
+
 type Entry = Record<string, unknown>;
 
 function user(uuid: string, parentUuid: string | null, text: string, extra: Entry = {}): Entry {
@@ -129,6 +138,28 @@ function compactTranscript(): Entry[] {
     { ...assistant(C_A2, C_U2, "api-c2", "after answer"), sessionId: COMPACT_SESSION_ID },
     { ...user(C_U3, C_A2, "after two"), sessionId: COMPACT_SESSION_ID },
   ];
+}
+
+/** turn 中途自动压缩：M_U2 发出后 agent 刚开始作答就触发 compaction，M_U2 因而落在
+ *  boundary 之前、不在 SDK 有效链上，但编辑器的显示链仍展示它并允许从它分叉。 */
+function midTurnCompactTranscript(): Entry[] {
+  return [
+    user(M_U1, null, "first"),
+    assistant(M_A1, M_U1, "api-m1", "answer one"),
+    user(M_U2, M_A1, "second, compacted mid-turn"),
+    assistant(M_A2, M_U2, "api-m2", "started answering"),
+    {
+      type: "system",
+      subtype: "compact_boundary",
+      uuid: M_BOUNDARY,
+      parentUuid: null,
+      logicalParentUuid: M_A2,
+      timestamp: "2026-01-01T00:00:02.000Z",
+      compactMetadata: { trigger: "auto", preTokens: 100, postTokens: 50 },
+    },
+    user(M_SUMMARY, M_BOUNDARY, "summary", { isCompactSummary: true }),
+    assistant(M_A3, M_SUMMARY, "api-m3", "finished answering"),
+  ].map((entry) => ({ ...entry, sessionId: MID_SESSION_ID }));
 }
 
 function writeTranscript(sessionId: string, entries: Entry[]): string {
@@ -315,6 +346,23 @@ describe("resolveForkAnchor feeding the real SDK fork", () => {
     expect(kept).not.toContain(FOLDED_PROMPT_ID);
     expect(kept).not.toContain(U3);
     expect(kept).not.toContain(ATTACHMENT);
+  });
+
+  it("resolves a pre-compaction anchor through the display chain and slices the real fork there", async () => {
+    const file = writeTranscript(MID_SESSION_ID, midTurnCompactTranscript());
+    // 前提：SDK 有效链从压缩摘要起步，锚点不在其上。
+    const effective = await getSessionMessages(MID_SESSION_ID);
+    expect(effective.map((message) => message.uuid)).not.toContain(M_U2);
+
+    const { upToMessageId, resolution } = await resolveWithRealReaders(MID_SESSION_ID, file, M_U2);
+    expect(upToMessageId).toBe(M_A1);
+    expect(resolution).toBe("compacted");
+
+    const forked = await forkSession(MID_SESSION_ID, { upToMessageId });
+    const kept = forkedMessages(forkedFile(forked.sessionId)).map(
+      (entry) => (entry["forkedFrom"] as Entry)["messageUuid"],
+    );
+    expect(kept).toEqual([M_U1, M_A1]);
   });
 
   it("errors on an unresolvable anchor instead of producing a whole-session copy", async () => {
