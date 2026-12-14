@@ -87,12 +87,16 @@ export class SessionTitles {
   constructor(
     private readonly agent: ClaudeAcpAgent,
     private readonly sessionId: string,
+    /** The client owns session titles and will push its own. Collecting text,
+     *  generating, and publishing fallbacks would only race that title (and
+     *  bill a small-model call per session). */
+    private readonly disabled = false,
   ) {}
 
   /** Collect a prompt's own text for the title, skipping openers not worth
-   *  titling after. No-op once the title is settled. */
+   *  titling after. No-op once the title is settled or titles are disabled. */
   onPrompt(prompt: PromptRequest["prompt"]): void {
-    if (this.settled) {
+    if (this.disabled || this.settled) {
       return;
     }
     const promptText = prompt
@@ -103,9 +107,10 @@ export class SessionTitles {
   }
 
   /** Collect the assistant's own answer for the title. Chunks are appended
-   *  verbatim so streamed text reassembles. No-op once the title is settled. */
+   *  verbatim so streamed text reassembles. No-op once the title is settled or
+   *  titles are disabled. */
   onAssistantText(content: ContentBlock): void {
-    if (this.settled || content.type !== "text") {
+    if (this.disabled || this.settled || content.type !== "text") {
       return;
     }
     this.context = appendTitleContext(this.context, content.text);
@@ -131,6 +136,11 @@ export class SessionTitles {
    *  not possible do we fall back to `summary`, which for an SDK-driven session
    *  is just the raw first prompt. */
   async onTurnEnd(session: Session): Promise<void> {
+    // A client that owns titles must not get the SDK summary either: it is the
+    // raw prompt on an SDK-driven session and would overwrite the client title.
+    if (this.disabled) {
+      return;
+    }
     const info = await this.readSessionInfo(session);
 
     if (info?.customTitle) {

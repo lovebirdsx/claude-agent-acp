@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { ClaudeAcpAgent, type AcpClient } from "../acp-agent.js";
-import { appendTitleContext } from "../session-titles.js";
+import { appendTitleContext, SessionTitles } from "../session-titles.js";
 import { Pushable } from "../utils.js";
 import { getSessionInfo } from "@anthropic-ai/claude-agent-sdk";
 import {
@@ -181,6 +181,40 @@ describe("session titles at turn-end", () => {
     expect(generateSessionTitle).toHaveBeenCalledWith(LONG_PROMPT, { persist: true });
     // The raw prompt was never published — only the generated title.
     expect(titles()).toEqual(["Explain add() in hello.py"]);
+  });
+
+  it("stays silent when the client owns titles", async () => {
+    const { client, titles } = titleRecorder();
+    const agent = newAgent(client);
+
+    // Even a stored title or a summary fallback must not be pushed: the client
+    // generates and pushes its own title, and anything from here would race it.
+    vi.mocked(getSessionInfo).mockResolvedValue({
+      sessionId: "test-session",
+      summary: LONG_PROMPT,
+      lastModified: 1_700_000_000_000,
+    } as any);
+
+    const input = new Pushable<any>();
+    const { query, generateSessionTitle } = wrapTitleQuery(oneTurn(input), "Client-owned title");
+    agent.sessions["test-session"] = mockSessionState(
+      {
+        query,
+        input,
+        titles: new SessionTitles(agent, "test-session", true),
+      },
+      agent,
+    );
+
+    await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: LONG_PROMPT }],
+    });
+    await agent.sessions["test-session"]?.consumer;
+
+    expect(generateSessionTitle).not.toHaveBeenCalled();
+    expect(getSessionInfo).not.toHaveBeenCalled();
+    expect(titles()).toEqual([]);
   });
 
   it("adopts a stored title and never generates over it", async () => {

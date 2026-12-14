@@ -132,6 +132,22 @@ describe("createSession options merging", () => {
     vi.unstubAllEnvs();
   });
 
+  describe("客户端标题所有权", () => {
+    it("传入 disableSessionTitles 时关闭 fork 的标题生成", async () => {
+      const { sessionId } = await agent.newSession({
+        cwd: emptyConfigDir,
+        mcpServers: [],
+        _meta: { claudeCode: { disableSessionTitles: true } },
+      });
+      expect((agent.sessions[sessionId]!.titles as any).disabled).toBe(true);
+    });
+
+    it("未传时保持上游自动标题", async () => {
+      const { sessionId } = await agent.newSession({ cwd: emptyConfigDir, mcpServers: [] });
+      expect((agent.sessions[sessionId]!.titles as any).disabled).toBe(false);
+    });
+  });
+
   describe("客户端模型目录同步", () => {
     const model = "acme-slow[1m]";
 

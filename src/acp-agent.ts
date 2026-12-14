@@ -1776,6 +1776,14 @@ export type NewSessionMeta = {
      * the more specific, per-session choice.
      */
     resumeModel?: string;
+    /**
+     * universe-editor extension (session/new + session/load + session/resume +
+     * session/fork): the client generates and pushes session titles itself, so
+     * the adapter must leave them alone. Suppresses the turn-end
+     * `generate_session_title` call (a small-model request per session) and the
+     * fallback `session_info_update`, both of which would race the client title.
+     */
+    disableSessionTitles?: boolean;
   };
   additionalRoots?: string[];
   /**
@@ -11887,7 +11895,11 @@ export class ClaudeAcpAgent {
         creationParams: params,
         settingsManager,
         effortSettingsOverride: configuredSettingsObject,
-        titles: new SessionTitles(this, sessionId),
+        titles: new SessionTitles(
+          this,
+          sessionId,
+          sessionMeta?.claudeCode?.disableSessionTitles === true,
+        ),
         accumulatedUsage: {
           inputTokens: 0,
           outputTokens: 0,
