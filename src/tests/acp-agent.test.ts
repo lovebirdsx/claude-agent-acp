@@ -23341,6 +23341,7 @@ describe("the SDK session id of a fresh Claude context", () => {
         sessionUpdate: async (notification: SessionNotification) => {
           updates.push(notification);
         },
+        extNotification: async () => {},
       } as unknown as AcpClient,
       { log: () => {}, error: () => {} },
     );
