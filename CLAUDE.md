@@ -10,7 +10,7 @@
 本 fork **独立维护**：产品行为契约由本仓库定义，上游变更按需**选择性吸收**（不再以 rebase / 保 diff 最小为目标）。改动满足「分块、单一职责、可验证」即可，不追求与上游代码形状一致：
 
 - **沿用本仓库风格**（`.prettierrc.json` = `printWidth:100 + tabWidth:2` + **分号 + 双引号**；`eslint.config.js`），与父项目（**无分号 + 单引号**）不同；**禁止无关格式化**。
-- **当心父项目工具链的自动格式化**：父项目根 `.prettierrc` 会把本目录 `.ts` 整文件重排（上千行无关改动）。用最小化精确 `Edit`，改完**立即检查 `git -C vendor/claude-agent-acp diff`**，发现被重排立刻 `git checkout` 还原。
+- **当心父项目自动格式化**：根 `.prettierrc` 会重排本目录 `.ts`（上千行无关改动）。用最小化 `Edit`，改完**立即查 `git -C vendor/claude-agent-acp diff`**，被重排就 `git checkout` 还原。
 - **提交前跑 `npm run check`**（lint + format:check）：CI 第 3 步即 format:check，漏跑直接红。
 - **分块、单一职责**：一次只解决一个行为问题；纯历史解析 / SDK·CLI 边界 / 生命周期编排各自成块，不夹带依赖升级或上游同步。优先落新文件，避免把逻辑堆进 `acp-agent.ts`（对齐 `interactive.ts` / `extra-models.ts` 的拆分）。
 - **可验证**：每个行为变更配走**生产入口**（真实 `session/load`、`unstable_forkSession` 等）的测试，且测试能抓错（改动被破坏时应变红），不能只断言函数 / 字段存在。
@@ -33,7 +33,7 @@
 - **官方订阅额度用量**（**`usage.ts`(新)** `acp-agent.ts`）：`SUBSCRIPTION_USAGE_METHOD`；SDK `usage_EXPERIMENTAL...` **必须运行时特性探测**，不能静态调用；`subscription_type: null` 是**正常值**。详见 [cases-session.md](cases-session.md)
 - **SendMessage 续跑子 Agent 的 live 重定向 + replay 分段回放**（`tools.ts` `acp-agent.ts`）：live：`redirectParentToolUseId` 原地改写 `parent_tool_use_id`；replay：`splitSubagentTranscriptByResumes` 按段分卡。详见 [cases-subagent.md](cases-subagent.md)
 - **resume 回放重放子代理执行过程**（`tools.ts` `acp-agent.ts`）：回放结束后**异步**（不阻塞 load）读 `<session>/subagents/agent-<id>.jsonl` 回灌成与 live 同形状嵌套通知；user 行只保留 tool_result。详见 [cases-subagent.md](cases-subagent.md)
-- **权限自动批准标记**（`acp-agent.ts` +17 行）：权限请求的 `toolCall._meta.claudeCode` 补 `clientMayAutoApproveOnce`（肯定式：缺字段=要人回答）与 `matchedAskRule` 否决位。编辑器已不再消费它（计划权限改为三档策略），保留给其他客户端。详见 [cases-permissions.md](cases-permissions.md)
+- **权限自动批准标记**（`acp-agent.ts` +17 行）：权限请求的 `toolCall._meta.claudeCode` 补 `clientMayAutoApproveOnce`（肯定式：缺字段=要人回答）与 `matchedAskRule` 否决位。编辑器已不消费（计划权限改三档），保留。详见 [cases-permissions.md](cases-permissions.md)
 - **`_meta.claudeCode.options.settings` 与 modelConfig 合并**（`acp-agent.ts` + `create-session-options.test.ts`）：调用方 settings 为**对象**时按键合并（调用方优先），不顶掉 `CLAUDE_MODEL_CONFIG` 派生的 `modelOverrides`/`availableModels`；字符串按路径透传
 - **落盘 entrypoint 默认 `universe-editor`**（`acp-agent.ts` `src/tests/create-session-options.test.ts`）：条件注入 `CLAUDE_CODE_ENTRYPOINT`（显式设置优先）；**不能用 `cli`**——CLI 强制改写为 `sdk-cli` 再被 /resume 过滤
 - **resume 回放恢复子代理用量 stats**（`tools.ts` `acp-agent.ts`）：回放结束异步从 transcript 逐轮累计重建，补发 `_meta._universe/subagentStats`。**勿用 sidecar 自带 `usage`/`totalTokens`——只覆盖最后一次 API 调用，低估几十倍**。详见 [cases-subagent.md](cases-subagent.md)
@@ -41,7 +41,7 @@
 - **会话后台活跃度通知**（`acp-agent.ts`）：`_universe/background_activity`（`{sessionId, backgroundTasks, autonomousTurn}`）覆盖后台任务与无 prompt 的自主 followup；ambient 不计、成功后才去重、load\|resume 补发；`idle` 不清标志（计时器兜底，详见 [cases-session.md](cases-session.md)）
 - **resume 重放恢复 Task 计划 + CLI 2.1.287 起的任务工具 opt-in**（`tools.ts` `acp-agent.ts`）：headless 的结构化数据在消息级 `tool_use_result` sidecar；TaskCreate 优先 sidecar 否则散文正则兜底；TaskUpdate 对未见 taskId 建占位条目。CLI 2.1.287 把任务工具门控在 `CLAUDE_CODE_ENABLE_TODO_TOOLS` 后（主循环模型名非第一方规范名即不暴露，网关路由常态），fork 默认注入 `1`（host/caller/settings.json env 显式设置让位；值走 CLI bool schema：1/true/yes/on 真）；缺它则不发 plan、plan 卡片空白
 - **resume reassert 编辑器记忆的会话模型**（`acp-agent.ts`）：transcript 恢复裸模型名丢 `[1m]` 后缀（窗口 1M 退化 200k）；editor 捎 `_meta.claudeCode.resumeModel`，优先级 env > resumeModel > settings.model，命中走既有 reassert-override
-- **其余小改（按中文提交信息识别）**（`acp-agent.ts` 等）：恢复已压缩会话重建完整显示历史（fullChain 优先于 resumedMessages；边界父链退到 preservedSegment.tailUuid 兜底）；compact 卡改结构化通知（`_universe/compaction`；30s 心跳去重）；resume 模型同步 CLI 往返移出关键路径；reapplyRuntimeConfig 判别联合修 typecheck；ExitPlanMode 拒绝透传用户反馈；修 rewind 后模型/effort 丢失；修新建 session 上下文窗口计算；**rewind / fork 支持**（分叉点/回退锚点均走磁盘兜底；fork 解析失败报错，详见 [cases-session.md](cases-session.md)）；**持久化会话标题**（backing `renameSession`）；**客户端标题所有权**（`_meta.claudeCode.disableSessionTitles:true` 时跳过自动标题与 fallback 推送）；会话列表携带 git 分支（`SessionInfo._meta.gitBranch`）；Explore 子代理结果持久化；修 electron-builder ESM 加载；工具调用错误上下文增强；listSessions 用最后真实消息时间戳；**AskUserQuestion 工具调用**（`ASK_USER_QUESTION_METHOD`，`interactive.ts`(新)）；**esbuild 单文件构建 + 二进制 env 注入**（`esbuild.config.mjs`(新)；meta 另采样 `cliVersion`）
+- **其余小改（按中文提交信息识别）**（`acp-agent.ts` 等）：恢复已压缩会话重建完整显示历史（fullChain 优先于 resumedMessages；边界父链退到 preservedSegment.tailUuid 兜底）；compact 卡改结构化通知（`_universe/compaction`；30s 心跳去重）；resume 模型同步 CLI 往返移出关键路径；reapplyRuntimeConfig 判别联合修 typecheck；ExitPlanMode 拒绝透传用户反馈；修 rewind 后模型/effort 丢失；修新建 session 上下文窗口计算；**rewind / fork 支持**（分叉点/回退锚点均走磁盘兜底；fork 解析失败报错；压缩卡 `forkAfterCompaction` 精确切到 boundary+summary、迟到 anchor 幂等合并，详见 [cases-session.md](cases-session.md)）；**持久化会话标题**（backing `renameSession`）；**客户端标题所有权**（`_meta.claudeCode.disableSessionTitles:true` 时跳过自动标题与 fallback 推送）；会话列表携带 git 分支（`SessionInfo._meta.gitBranch`）；Explore 子代理结果持久化；修 electron-builder ESM 加载；工具调用错误上下文增强；listSessions 用最后真实消息时间戳；**AskUserQuestion 工具调用**（`ASK_USER_QUESTION_METHOD`，`interactive.ts`(新)）；**esbuild 单文件构建 + 二进制 env 注入**（`esbuild.config.mjs`(新)；meta 另采样 `cliVersion`）
 
 另有 ext-notification `_claude/sdkMessage`（原始 SDK 消息旁路，供父项目重建连接快照）也是本地印章。
 

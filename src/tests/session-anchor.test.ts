@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { messageIdForGrouping } from "../acp-agent.js";
 import {
+  resolveCompactionForkAnchor,
   resolveForkAnchor,
   resolveRewindAnchor,
   type AnchorChainMessage,
@@ -271,5 +272,77 @@ describe("resolveRewindAnchor", () => {
     expect(readChain).toHaveBeenCalledWith("/proj");
     await anchor("uuid-user-3", { dir: "" });
     expect(readChain).toHaveBeenLastCalledWith(undefined);
+  });
+});
+
+describe("resolveCompactionForkAnchor", () => {
+  function resolveCompaction(raw: RawTranscriptEntry[] | undefined, anchor = "boundary") {
+    const readRawEntries = vi.fn(async () => raw);
+    return {
+      readRawEntries,
+      result: resolveCompactionForkAnchor({
+        sessionId: "s1",
+        anchor,
+        readRawEntries,
+      }),
+    };
+  }
+
+  const COMPACTION_RAW: RawTranscriptEntry[] = [
+    { uuid: "pre-1", parentUuid: null, type: "user", message: {} },
+    {
+      uuid: "boundary",
+      parentUuid: null,
+      logicalParentUuid: "pre-1",
+      type: "system",
+      subtype: "compact_boundary",
+      message: {},
+    },
+    { uuid: "summary", parentUuid: "boundary", type: "user", isCompactSummary: true, message: {} },
+    { uuid: "post-1", parentUuid: "summary", type: "user", message: {} },
+  ];
+
+  it("把 compact_boundary 锚点解析到其后的摘要行（inclusive 切片含边界与摘要）", async () => {
+    const { result, readRawEntries } = resolveCompaction(COMPACTION_RAW);
+    await expect(result).resolves.toEqual({ upToMessageId: "summary", resolution: "summary" });
+    expect(readRawEntries).toHaveBeenCalledTimes(1);
+  });
+
+  it("边界后没有摘要行时切在边界自身", async () => {
+    const raw = COMPACTION_RAW.filter((entry) => entry.isCompactSummary !== true);
+    const { result } = resolveCompaction(raw);
+    await expect(result).resolves.toEqual({ upToMessageId: "boundary", resolution: "boundary" });
+  });
+
+  it("遇到下一个 compact_boundary 即停止查找，不越界取后续摘要", async () => {
+    const raw: RawTranscriptEntry[] = [
+      ...COMPACTION_RAW.slice(0, 2),
+      {
+        uuid: "boundary-2",
+        parentUuid: null,
+        type: "system",
+        subtype: "compact_boundary",
+        message: {},
+      },
+      {
+        uuid: "summary-2",
+        parentUuid: "boundary-2",
+        type: "user",
+        isCompactSummary: true,
+        message: {},
+      },
+    ];
+    const { result } = resolveCompaction(raw);
+    await expect(result).resolves.toEqual({ upToMessageId: "boundary", resolution: "boundary" });
+  });
+
+  it("只接受 compact_boundary 行作为锚点", async () => {
+    const { result } = resolveCompaction(COMPACTION_RAW, "pre-1");
+    await expect(result).rejects.toThrow(/not found/i);
+  });
+
+  it("锚点缺失或 transcript 读不到时报 invalidParams，绝不回落整份复制", async () => {
+    await expect(resolveCompaction(COMPACTION_RAW, "no-such").result).rejects.toThrow(/not found/i);
+    await expect(resolveCompaction(undefined).result).rejects.toThrow(/not found/i);
   });
 });

@@ -3,7 +3,7 @@ import { forkSession, getSessionMessages } from "@anthropic-ai/claude-agent-sdk"
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { messageIdForGrouping } from "../acp-agent.js";
-import { resolveForkAnchor } from "../session-anchor.js";
+import { resolveCompactionForkAnchor, resolveForkAnchor } from "../session-anchor.js";
 import { rebuildTranscriptDisplayChain, type RawTranscriptEntry } from "../transcript-history.js";
 
 /**
@@ -375,5 +375,42 @@ describe("resolveForkAnchor feeding the real SDK fork", () => {
   it("errors on a first-message anchor that has no predecessor", async () => {
     const file = writeTranscript(SESSION_ID, linearTranscript());
     await expect(resolveWithRealReaders(SESSION_ID, file, U1)).rejects.toThrow(/first message/i);
+  });
+});
+
+describe("resolveCompactionForkAnchor feeding the real SDK fork", () => {
+  it("forks through the boundary's summary so the new session starts compacted", async () => {
+    const file = writeTranscript(MID_SESSION_ID, midTurnCompactTranscript());
+
+    const { upToMessageId, resolution } = await resolveCompactionForkAnchor({
+      sessionId: MID_SESSION_ID,
+      anchor: M_BOUNDARY,
+      readRawEntries: async () => readRawEntries(file),
+    });
+    expect(upToMessageId).toBe(M_SUMMARY);
+    expect(resolution).toBe("summary");
+
+    const forked = await forkSession(MID_SESSION_ID, { upToMessageId });
+    const kept = forkedMessages(forkedFile(forked.sessionId)).map(
+      (entry) => (entry["forkedFrom"] as Entry)["messageUuid"],
+    );
+    expect(kept).toContain(M_BOUNDARY);
+    expect(kept).toContain(M_SUMMARY);
+    expect(kept).not.toContain(M_A3);
+
+    const effective = await getSessionMessages(forked.sessionId);
+    expect(effective).toHaveLength(1);
+    expect(JSON.stringify(effective[0]?.message)).toContain("summary");
+  });
+
+  it("errors on an unknown compaction anchor instead of copying the whole session", async () => {
+    const file = writeTranscript(MID_SESSION_ID, midTurnCompactTranscript());
+    await expect(
+      resolveCompactionForkAnchor({
+        sessionId: MID_SESSION_ID,
+        anchor: "no-such-boundary",
+        readRawEntries: async () => readRawEntries(file),
+      }),
+    ).rejects.toThrow(/not found/i);
   });
 });

@@ -2,6 +2,7 @@ import { RequestError } from "@agentclientprotocol/sdk";
 import {
   findFoldedPromptAnchor,
   findFoldedPromptParent,
+  isCompactBoundaryEntry,
   isDisplayMessageEntry,
   rebuildTranscriptDisplayChain,
   type RawTranscriptEntry,
@@ -206,4 +207,59 @@ export async function resolveRewindAnchor(
   const folded = findFoldedPromptAnchor(rawEntries, messageId, located?.chain ?? chain);
   if (folded === undefined) return undefined;
   return { anchorUuid: folded.uuid, previousUuid: folded.parentUuid, resolution: "folded" };
+}
+
+/** {@link resolveCompactionForkAnchor} 的依赖。 */
+export type CompactionForkAnchorDependencies = {
+  sessionId: string;
+  /** `_meta.forkAfterCompaction`：claude 侧是 compact_boundary 行的 uuid。 */
+  anchor: string;
+  readRawEntries: () => Promise<RawTranscriptEntry[] | undefined>;
+};
+
+export type CompactionForkAnchorResolution = {
+  /** 传给 SDK `forkSession({upToMessageId})` 的切点（inclusive）。 */
+  upToMessageId: string;
+  resolution: "summary" | "boundary";
+};
+
+/**
+ * Resolve the fork slice point for a "fork after compaction" request. The
+ * client passes the compact_boundary row's uuid (stable on disk and across
+ * replay). A fork resumed from a transcript that ends at the boundary alone
+ * would lose the generated summary, so the slice includes the boundary's
+ * following `isCompactSummary` row when present; otherwise it stops at the
+ * boundary itself. A missing boundary is an invalid request, never a silent
+ * full copy (same rule as {@link resolveForkAnchor}).
+ */
+export async function resolveCompactionForkAnchor(
+  dependencies: CompactionForkAnchorDependencies,
+): Promise<CompactionForkAnchorResolution> {
+  const entries = await dependencies.readRawEntries();
+  const boundaryIndex =
+    entries?.findIndex(
+      (entry) => isCompactBoundaryEntry(entry) && entry.uuid === dependencies.anchor,
+    ) ?? -1;
+  if (entries === undefined || boundaryIndex < 0) {
+    throw RequestError.invalidParams(
+      { anchor: dependencies.anchor },
+      `Compaction anchor ${dependencies.anchor} was not found in session ${dependencies.sessionId}`,
+    );
+  }
+  for (let index = boundaryIndex + 1; index < entries.length; index++) {
+    const entry = entries[index];
+    if (entry === undefined) continue;
+    if (entry.isCompactSummary === true) {
+      return { upToMessageId: entry.uuid, resolution: "summary" };
+    }
+    if (isCompactBoundaryEntry(entry) || isDisplayMessageEntry(entry)) break;
+  }
+  const boundary = entries[boundaryIndex];
+  if (boundary === undefined) {
+    throw RequestError.invalidParams(
+      { anchor: dependencies.anchor },
+      `Compaction anchor ${dependencies.anchor} was not found in session ${dependencies.sessionId}`,
+    );
+  }
+  return { upToMessageId: boundary.uuid, resolution: "boundary" };
 }

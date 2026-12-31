@@ -98,7 +98,11 @@ import {
   rebuildTranscriptDisplayChain,
   type RawTranscriptEntry,
 } from "./transcript-history.js";
-import { resolveForkAnchor, resolveRewindAnchor } from "./session-anchor.js";
+import {
+  resolveCompactionForkAnchor,
+  resolveForkAnchor,
+  resolveRewindAnchor,
+} from "./session-anchor.js";
 import { releaseQueryResources } from "./query-resources.js";
 import {
   AcpSessionNotification,
@@ -460,6 +464,8 @@ interface CompactionNotification {
   id: string;
   phase: "start" | "success" | "failed";
   reason?: string;
+  /** compact_boundary 行 uuid（仅成功压缩卡片携带），用于 `_meta.forkAfterCompaction`。 */
+  anchor?: string;
 }
 
 /**
@@ -3219,7 +3225,27 @@ export class ClaudeAcpAgent {
     // and not X itself — so we key on the predecessor of the anchored user turn.
     // A fork point that cannot be resolved is an error (see `forkSliceBefore`),
     // never a silent fold back to a full copy of the session.
-    const rewindTo = (params._meta as { rewindTo?: unknown } | undefined)?.rewindTo;
+    const forkMeta = params._meta as
+      { rewindTo?: unknown; forkAfterCompaction?: unknown } | undefined;
+    const forkAfterCompaction = forkMeta?.forkAfterCompaction;
+    if (forkAfterCompaction !== undefined) {
+      if (typeof forkAfterCompaction !== "string" || forkAfterCompaction.length === 0) {
+        throw RequestError.invalidParams(
+          { compactionAnchor: forkAfterCompaction },
+          "forkAfterCompaction must be a non-empty string",
+        );
+      }
+      const upToMessageId = await this.forkAfterCompactionPoint(
+        params.sessionId,
+        forkAfterCompaction,
+      );
+      const { sessionId } = await sdkForkSession(params.sessionId, {
+        dir: params.cwd,
+        upToMessageId,
+      });
+      return { sessionId };
+    }
+    const rewindTo = forkMeta?.rewindTo;
     if (typeof rewindTo === "string") {
       const upToMessageId = await this.forkSliceBefore(params.sessionId, rewindTo, params.cwd);
       // Do NOT create a resident session here: the client loads the fork next
@@ -4274,6 +4300,11 @@ export class ClaudeAcpAgent {
     // frame that ends the compaction clears it, result or not; a
     // `compact_boundary` deliberately does not (see the status case).
     let currentCompactionId: string | undefined;
+    // 压缩锚点（compact_boundary 的 uuid）：终态通知携带给编辑器，供压缩后 fork。
+    let currentCompactionAnchor: string | undefined;
+    // 已发终态的压缩 id/anchor：compact_boundary 可能晚于 `compact_result`
+    // 到达，此时补发同 id 的 anchor-only success，由编辑器幂等合并。
+    let settledCompaction: { id: string; anchor?: string } | undefined;
     // Anthropic API message id of the assistant message currently being
     // streamed, captured from `message_start` so the streamed chunks that follow
     // (whose delta events don't carry it) can all be tagged with the same,
@@ -5468,6 +5499,8 @@ export class ClaudeAcpAgent {
                   // the editor's card stopwatch and progress bar.
                   if (currentCompactionId === undefined) {
                     currentCompactionId = randomUUID();
+                    currentCompactionAnchor = undefined;
+                    settledCompaction = undefined;
                     await this.client.extNotification(COMPACTION_METHOD, {
                       sessionId: message.session_id,
                       id: currentCompactionId,
@@ -5480,12 +5513,17 @@ export class ClaudeAcpAgent {
                 } else if (message.compact_result === "success") {
                   await compaction.finish(message.uuid, "completed");
                   if (currentCompactionId !== undefined) {
+                    const id = currentCompactionId;
+                    const anchor = currentCompactionAnchor;
                     await this.client.extNotification(COMPACTION_METHOD, {
                       sessionId: message.session_id,
-                      id: currentCompactionId,
+                      id,
                       phase: "success",
+                      ...(anchor !== undefined ? { anchor } : {}),
                     } satisfies CompactionNotification);
+                    settledCompaction = { id, ...(anchor !== undefined ? { anchor } : {}) };
                     currentCompactionId = undefined;
+                    currentCompactionAnchor = undefined;
                   }
                 } else if (message.compact_result === "failed") {
                   await compaction.finish(message.uuid, "failed", {
@@ -5499,6 +5537,8 @@ export class ClaudeAcpAgent {
                       ...(message.compact_error ? { reason: message.compact_error } : {}),
                     } satisfies CompactionNotification);
                     currentCompactionId = undefined;
+                    currentCompactionAnchor = undefined;
+                    settledCompaction = undefined;
                   }
                 } else if (message.status === null && message.permissionMode === undefined) {
                   // A compaction can also end without a result (hookBlocked, a
@@ -5507,6 +5547,8 @@ export class ClaudeAcpAgent {
                   // permission-mode switch also reports `status: null` (plus
                   // `permissionMode`) and is NOT a compaction end.
                   currentCompactionId = undefined;
+                  currentCompactionAnchor = undefined;
+                  settledCompaction = undefined;
                 }
                 break;
               }
@@ -5528,6 +5570,35 @@ export class ClaudeAcpAgent {
                 // window (modelUsage / the model heuristic) stands.
                 //
                 const compactMetadata = message.compact_metadata;
+                const compactionAnchor =
+                  typeof message.uuid === "string" && message.uuid.length > 0
+                    ? message.uuid
+                    : undefined;
+                if (compactionAnchor !== undefined) {
+                  if (currentCompactionId !== undefined) {
+                    currentCompactionAnchor = compactionAnchor;
+                  } else if (settledCompaction !== undefined) {
+                    if (settledCompaction.anchor === undefined) {
+                      settledCompaction = { id: settledCompaction.id, anchor: compactionAnchor };
+                      await this.client.extNotification(COMPACTION_METHOD, {
+                        sessionId: params.sessionId,
+                        id: settledCompaction.id,
+                        phase: "success",
+                        anchor: compactionAnchor,
+                      } satisfies CompactionNotification);
+                    }
+                  } else {
+                    // 未见 start（如进程重启后首帧就是 boundary）：补一张成功卡片。
+                    const id = randomUUID();
+                    settledCompaction = { id, anchor: compactionAnchor };
+                    await this.client.extNotification(COMPACTION_METHOD, {
+                      sessionId: params.sessionId,
+                      id,
+                      phase: "success",
+                      anchor: compactionAnchor,
+                    } satisfies CompactionNotification);
+                  }
+                }
                 await compaction.finish(
                   message.uuid,
                   "completed",
@@ -8768,6 +8839,24 @@ export class ClaudeAcpAgent {
    * `SessionTiming` 起止与日志——它记录「这个 fork 到底按哪条来源解析的」，是
    * 「为什么我的 fork 不对」报告的第一现场。
    */
+  /**
+   * 生产调用点：解析压缩后 fork 锚点（`_meta.forkAfterCompaction`，compact_boundary
+   * 行 uuid）对应的 SDK 切点。与 `forkSliceBefore` 同形，解析失败报错不回落整份复制。
+   */
+  private async forkAfterCompactionPoint(sessionId: string, anchor: string): Promise<string> {
+    const timing = new SessionTiming(this.logger, "fork", sessionId);
+    const { upToMessageId, resolution } = await resolveCompactionForkAnchor({
+      sessionId,
+      anchor,
+      readRawEntries: () => this.readTranscriptEntries(sessionId),
+    });
+    timing.phase(
+      "fork-point",
+      ` resolution=compaction-${resolution} anchor=${anchor} upTo=${upToMessageId}`,
+    );
+    return upToMessageId;
+  }
+
   private async forkSliceBefore(
     sessionId: string,
     messageId: string,
@@ -9561,10 +9650,13 @@ export class ClaudeAcpAgent {
         // history it summarizes, so it stays hidden — matching the live view,
         // where the SDK never streams it either.
         if (isCompactBoundaryEntry(message as RawTranscriptEntry)) {
+          const anchor =
+            typeof message.uuid === "string" && message.uuid.length > 0 ? message.uuid : undefined;
           await this.client.extNotification(COMPACTION_METHOD, {
             sessionId,
             id: randomUUID(),
             phase: "success",
+            ...(anchor !== undefined ? { anchor } : {}),
           } satisfies CompactionNotification);
           continue;
         }

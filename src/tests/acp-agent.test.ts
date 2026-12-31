@@ -9968,6 +9968,94 @@ describe("unstable_forkSession fork point (excludes anchored user turn)", () => 
     ).rejects.toThrow(/first message/i);
     expect(forkSession).not.toHaveBeenCalled();
   });
+
+  it("forks after a compaction by slicing through the boundary's following summary", async () => {
+    const agent = createMockAgent();
+    vi.spyOn(agent as any, "readTranscriptEntries").mockResolvedValue([
+      { type: "user", uuid: "uuid-user-1", parentUuid: null, message: {} },
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "uuid-boundary-1",
+        parentUuid: null,
+        logicalParentUuid: "uuid-user-1",
+      },
+      {
+        type: "user",
+        uuid: "uuid-summary-1",
+        parentUuid: "uuid-boundary-1",
+        isCompactSummary: true,
+        message: {},
+      },
+      { type: "user", uuid: "uuid-user-2", parentUuid: "uuid-summary-1", message: {} },
+    ] as any);
+
+    const result = await agent.unstable_forkSession({
+      sessionId: "test-session",
+      cwd: "/proj",
+      _meta: { forkAfterCompaction: "uuid-boundary-1" },
+    } as any);
+
+    expect(result).toEqual({ sessionId: "forked-session" });
+    expect(forkSession).toHaveBeenCalledWith("test-session", {
+      dir: "/proj",
+      upToMessageId: "uuid-summary-1",
+    });
+  });
+
+  it("slices at the boundary itself when no summary row follows", async () => {
+    const agent = createMockAgent();
+    vi.spyOn(agent as any, "readTranscriptEntries").mockResolvedValue([
+      { type: "user", uuid: "uuid-user-1", parentUuid: null, message: {} },
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "uuid-boundary-1",
+        parentUuid: null,
+        logicalParentUuid: "uuid-user-1",
+      },
+      { type: "user", uuid: "uuid-user-2", parentUuid: "uuid-boundary-1", message: {} },
+    ] as any);
+
+    await agent.unstable_forkSession({
+      sessionId: "test-session",
+      cwd: "/proj",
+      _meta: { forkAfterCompaction: "uuid-boundary-1" },
+    } as any);
+
+    expect(forkSession).toHaveBeenCalledWith("test-session", {
+      dir: "/proj",
+      upToMessageId: "uuid-boundary-1",
+    });
+  });
+
+  it("rejects an unknown compaction anchor instead of copying the whole session", async () => {
+    const agent = createMockAgent();
+    vi.spyOn(agent as any, "readTranscriptEntries").mockResolvedValue(undefined);
+
+    await expect(
+      agent.unstable_forkSession({
+        sessionId: "test-session",
+        cwd: "/proj",
+        _meta: { forkAfterCompaction: "uuid-missing" },
+      } as any),
+    ).rejects.toThrow(/not found/i);
+    expect(forkSession).not.toHaveBeenCalled();
+  });
+
+  it("rejects malformed forkAfterCompaction instead of falling back to a full copy", async () => {
+    const agent = createMockAgent();
+    for (const value of [null, 7, {}, "", []]) {
+      await expect(
+        agent.unstable_forkSession({
+          sessionId: "test-session",
+          cwd: "/proj",
+          _meta: { forkAfterCompaction: value },
+        } as any),
+      ).rejects.toThrow(/non-empty string/i);
+    }
+    expect(forkSession).not.toHaveBeenCalled();
+  });
 });
 
 describe("getOrCreateSession param change detection", () => {
@@ -13122,7 +13210,15 @@ describe("assembled assistant text fallback", () => {
   function compactionNotices(extNotifications: { method: string; params: any }[]) {
     return extNotifications
       .filter((notification) => notification.method === COMPACTION_METHOD)
-      .map((notification) => notification.params as { id: string; phase: string; reason?: string });
+      .map(
+        (notification) =>
+          notification.params as {
+            id: string;
+            phase: string;
+            reason?: string;
+            anchor?: string;
+          },
+      );
   }
 
   /** A compaction ending with no result: hookBlocked, a discarded precompute, or compact_end. */
@@ -13874,6 +13970,105 @@ describe("assembled assistant text fallback", () => {
     const notices = compactionNotices(extNotifications);
     expect(notices.map((notice) => notice.phase)).toEqual(["start", "success"]);
     expect(notices[0].id).toBe(notices[1].id);
+  });
+
+  it("carries the compact_boundary uuid as anchor on the success notice", async () => {
+    const { agent, extNotifications } = createMockAgentWithCapture();
+    injectSession(agent, [
+      compactingStatus("compact-start"),
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "compact-boundary",
+        session_id: "test-session",
+        compact_metadata: {
+          trigger: "auto",
+          pre_tokens: 180000,
+          post_tokens: 12345,
+          duration_ms: 2500,
+        },
+      },
+      compactResult("success", "compact-completed"),
+      replayedResult("conversation summarized"),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "continue" }] });
+
+    const notices = compactionNotices(extNotifications);
+    expect(notices.map((notice) => notice.phase)).toEqual(["start", "success"]);
+    expect(notices[1]).toMatchObject({ phase: "success", anchor: "compact-boundary" });
+    expect(notices[0].anchor).toBeUndefined();
+  });
+
+  it("emits an anchor-only success when compact_boundary arrives after compact_result", async () => {
+    const { agent, extNotifications } = createMockAgentWithCapture();
+    injectSession(agent, [
+      compactingStatus("compact-start"),
+      compactResult("success", "compact-completed"),
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "compact-boundary",
+        session_id: "test-session",
+        compact_metadata: {
+          trigger: "auto",
+          pre_tokens: 180000,
+          post_tokens: 12345,
+          duration_ms: 2500,
+        },
+      },
+      replayedResult("conversation summarized"),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "continue" }] });
+
+    const notices = compactionNotices(extNotifications);
+    expect(notices.map((notice) => notice.phase)).toEqual(["start", "success", "success"]);
+    expect(notices[1].anchor).toBeUndefined();
+    expect(notices[2].id).toBe(notices[1].id);
+    expect(notices[2].anchor).toBe("compact-boundary");
+  });
+
+  it("does not attach a later orphan boundary to a card settled before a result-less end", async () => {
+    const { agent, extNotifications } = createMockAgentWithCapture();
+    injectSession(agent, [
+      compactingStatus("compact-first-start"),
+      compactResult("success", "compact-first-completed"),
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "compact-boundary-1",
+        session_id: "test-session",
+        compact_metadata: { trigger: "auto", pre_tokens: 100, post_tokens: 10 },
+      },
+      compactionEndWithoutResult("compact-end"),
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "compact-boundary-2",
+        session_id: "test-session",
+        compact_metadata: { trigger: "auto", pre_tokens: 100, post_tokens: 10 },
+      },
+      replayedResult("conversation summarized"),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "continue" }] });
+
+    const notices = compactionNotices(extNotifications);
+    expect(notices.map((notice) => notice.phase)).toEqual([
+      "start",
+      "success",
+      "success",
+      "success",
+    ]);
+    expect(notices[1].anchor).toBeUndefined();
+    expect(notices[2]).toMatchObject({ anchor: "compact-boundary-1" });
+    expect(notices[2].id).toBe(notices[1].id);
+    expect(notices[3]).toMatchObject({ anchor: "compact-boundary-2" });
+    expect(notices[3].id).not.toBe(notices[1].id);
   });
 
   it("emits a completed compaction tool call for a terminal-only result", async () => {
@@ -23816,6 +24011,25 @@ describe("replaySessionHistory across compaction (full transcript replay)", () =
     ]);
     // The full-chain path never consults the SDK's effective chain.
     expect(getSessionMessages).not.toHaveBeenCalled();
+  });
+
+  it("stamps the boundary uuid as anchor on the replayed compaction card", async () => {
+    await writeCompactedTranscript();
+    const notices: Record<string, unknown>[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async () => {},
+        extNotification: async (method: string, params: Record<string, unknown>) => {
+          if (method === COMPACTION_METHOD) notices.push(params);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+
+    await (agent as any).replaySessionHistory(sessionId);
+
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ phase: "success", anchor: "cb" });
   });
 
   // Real-corpus shape: the CLI stamped a display-order link no row carries (or

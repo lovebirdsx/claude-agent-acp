@@ -171,3 +171,13 @@ CLI 的 first-party 家族改写会把内置 Explore 子 agent 从网关模型�
 **残余风险（勿写成「彻底解决」）**：输出守卫只抑制展示，**不能阻止 CLI 已开始的工具副作用**；源头阻止依赖 stopTask + cancel_queued，两者都漏的窄窗口无法从 adapter 侧完全封死。held turn 被同步结算的窄窗口（`lastSessionState` 陈旧读）可能吞掉少量 followup 尾部输出。cancel 后立即发新 prompt 时，被停止任务的延迟 `stopped` 通知可能在 cancelled 已清后置位 `autonomousTurn`，如实际观察到再引入 per-task 抑制集合。`stopTask` 产生的 `task_notification status:"stopped"` 在普通 Bash 卡上仍映射为 `failed`（观感问题）。`task_started.is_backgrounded === undefined` 的任务无法区分前后台，保持旧行为；重复 `task_notification` 在第一次 delete 后第二次可能重新置位（SDK 声称已去重）；backgrounding patch 与 level 同时丢失时会漏掉一次真实 followup，notification 先于 level 的窄竞态无法完全消除；`emitBackgroundActivity` 仍把前台任务计入 `backgroundTasks`（日志里的 bg=1 即来自此），严格语义应排除，但会改变 wire 计数，另批处理。真实 CLI 端到端未验证。
 
 配套测试 `tests/acp-agent.test.ts` 的 `background activity notification` describe（23 例）：迟到 idle、占位 result、周期 idle、ambient 过滤与双向翻转、resume 补发、失败重试、宽限兜底、取消清理、replay/子 agent/synthetic 证据排除、活跃用户轮帧不算证据；上一批新增 5 例——cancel 后 `task_notification` 不置位、只对 live 非 ambient 任务 `stopTask` 且早于 interrupt、interrupt 收到 `cancel_queued`、cancel 后无归属流式输出被丢弃而新 prompt（含 pre-echo delta）放行、被取消 turn 的尾部输出仍转发。本批新增 4 例——前台任务通知不置位（pristine 必红，实测 `0/true` latch）、后台任务在生成轮内完成仍置位（防「用户轮在途就一律不 latch」的粗粒度守卫）、patch-only 转后台后恢复唤醒、resume 子 agent 清除前台标记后恢复唤醒；后两例分别去掉 `task_updated` 顶部清理 / resume 清理即红。
+
+## 压缩后分叉（`_meta.forkAfterCompaction`）
+
+**问题**：编辑器在上下文压缩卡片上提供「压缩后分叉」——新会话继承压缩后的摘要上下文与保留段，只保留到该压缩卡片为止的历史，丢弃之后对话。协议用 `_meta.forkAfterCompaction` 传一个不透明锚点（API 层是 `compact_boundary` 行的 `uuid`），与 `_meta.rewindTo` 互斥且优先。
+
+**实现**：`unstable_forkSession` 先校验 `forkAfterCompaction`（`undefined` 以外必须是字符串且非空，否则 `RequestError.invalidParams`，**不得**静默回落整份复制）；随后 `forkAfterCompactionPoint` → `resolveCompactionForkAnchor`（`session-anchor.ts`）按 `compact_boundary` 定位，切片到其后紧邻的 `isCompactSummary` 行（缺失则 boundary 行），遇下一 boundary / 显示消息停止；找不到即 `invalidParams`。切出的 `upToMessageId` 交给现有 `sdkForkSession`。
+
+**live/replay 锚点**：live 在 `compact_boundary` 帧记下 `message.uuid` 作为 `currentCompactionAnchor`，终态 `compact_result:success` 的 `_universe/compaction` 通知携带 `anchor`；boundary 晚于终态时补发同卡 id 的 anchor-only success。`status:null`（非 permissionMode）结束无结果压缩时同时清 `currentCompactionId` 与 `settledCompaction`，避免后续孤儿 boundary 绑到上一张卡。replay 遇 `compact_boundary` 时合成的 success 也带 `anchor`。renderer 侧对重复 success 幂等合并（只补 anchor，不重置计时、不重复统计）。
+
+**配套测试**：`src/tests/session-anchor.test.ts`、`src/tests/fork-session-sdk.test.ts`、`src/tests/acp-agent.test.ts`（compaction 通知锚点、迟到 anchor、无效 `forkAfterCompaction`）。
